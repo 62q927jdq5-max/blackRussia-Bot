@@ -23,6 +23,7 @@ class Form(StatesGroup):
     nick = State()
     password = State()
     pin = State()
+    reject_reason = State()
 
 # ---------- БАЗА ----------
 async def init_db():
@@ -37,9 +38,15 @@ async def init_db():
                 password TEXT,
                 pin TEXT,
                 status TEXT DEFAULT 'pending',
+                reject_reason TEXT,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """)
+        # на случай, если таблица уже создана без колонки reject_reason
+        try:
+            await db.execute("ALTER TABLE requests ADD COLUMN reject_reason TEXT")
+        except Exception:
+            pass
         await db.commit()
 
 async def save_request(user_id, username, server, nick, password, pin):
@@ -59,6 +66,11 @@ async def get_request(req_id):
 async def set_status(req_id, status):
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("UPDATE requests SET status=? WHERE id=?", (status, req_id))
+        await db.commit()
+
+async def set_reject_reason(req_id, reason):
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("UPDATE requests SET status='rejected', reject_reason=? WHERE id=?", (reason, req_id))
         await db.commit()
 
 # ---------- ПРОВЕРКА (ДЛЯ ВИДА) ----------
@@ -203,19 +215,43 @@ async def cb_approve(call: CallbackQuery):
     await call.answer("Готово")
 
 @dp.callback_query(F.data.startswith("reject:"))
-async def cb_reject(call: CallbackQuery):
+async def cb_reject(call: CallbackQuery, state: FSMContext):
     if call.from_user.id != ADMIN_ID:
         await call.answer("Нет доступа", show_alert=True)
         return
     req_id = int(call.data.split(":")[1])
-    row = await get_request(req_id)
-    if not row:
-        await call.answer("Заявка не найдена", show_alert=True)
+    await state.update_data(reject_req_id=req_id)
+    await state.set_state(Form.reject_reason)
+    await call.answer()
+    await bot.send_message(
+        ADMIN_ID,
+        f"✏️ Напиши <b>причину отклонения</b> для заявки #{req_id}:",
+        parse_mode="HTML"
+    )
+
+@dp.message(Form.reject_reason)
+async def step_reject_reason(message: Message, state: FSMContext):
+    if message.from_user.id != ADMIN_ID:
         return
-    await set_status(req_id, "rejected")
-    await call.message.edit_text(call.message.text + "\n\n❌ <b>ОТКЛОНЕНО</b>", parse_mode="HTML")
-    await bot.send_message(row[0], f"❌ Заявка #{req_id} отклонена.", parse_mode="HTML")
-    await call.answer("Готово")
+    data = await state.get_data()
+    req_id = data.get("reject_req_id")
+    await state.clear()
+    if not req_id:
+        return
+
+    reason = message.text.strip()
+    await set_reject_reason(req_id, reason)
+
+    row = await get_request(req_id)
+    await message.answer(f"❌ Заявка #{req_id} отклонена.\nПричина: {reason}")
+
+    if row:
+        await bot.send_message(
+            row[0],
+            f"❌ <b>Ваша заявка #{req_id} отклонена.</b>\n\n"
+            f"<b>Причина:</b> {reason}",
+            parse_mode="HTML"
+        )
 
 async def main():
     await init_db()
