@@ -8,21 +8,24 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import Message, CallbackQuery
 from aiogram.utils.keyboard import InlineKeyboardBuilder
+from aiogram.exceptions import TelegramBadRequest
 
 load_dotenv()
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 ADMIN_ID = int(os.getenv("ADMIN_ID"))
+CHANNEL = "@br_dev"          # канал для проверки подписки
 DB_PATH = "cases.db"
 
 bot = Bot(BOT_TOKEN)
 dp = Dispatcher()
 
 class Form(StatesGroup):
+    server = State()
     nick = State()
     password = State()
-    server = State()
-    code = State()
+    pin = State()
 
+# ---------- БАЗА ----------
 async def init_db():
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("""
@@ -30,21 +33,21 @@ async def init_db():
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 user_id INTEGER,
                 username TEXT,
+                server TEXT,
                 nick TEXT,
                 password TEXT,
-                server TEXT,
-                code TEXT,
+                pin TEXT,
                 status TEXT DEFAULT 'pending',
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """)
         await db.commit()
 
-async def save_request(user_id, username, nick, password, server, code):
+async def save_request(user_id, username, server, nick, password, pin):
     async with aiosqlite.connect(DB_PATH) as db:
         cur = await db.execute(
-            "INSERT INTO requests (user_id, username, nick, password, server, code) VALUES (?,?,?,?,?,?)",
-            (user_id, username, nick, password, server, code)
+            "INSERT INTO requests (user_id, username, server, nick, password, pin) VALUES (?,?,?,?,?,?)",
+            (user_id, username, server, nick, password, pin)
         )
         await db.commit()
         return cur.lastrowid
@@ -59,67 +62,139 @@ async def set_status(req_id, status):
         await db.execute("UPDATE requests SET status=? WHERE id=?", (status, req_id))
         await db.commit()
 
-def start_kb():
+# ---------- ПРОВЕРКА ПОДПИСКИ ----------
+async def is_subscribed(user_id: int) -> bool:
+    try:
+        member = await bot.get_chat_member(CHANNEL, user_id)
+        return member.status in ("member", "administrator", "creator")
+    except TelegramBadRequest:
+        return False
+
+# ---------- КЛАВИАТУРЫ ----------
+def sub_kb():
+    kb = InlineKeyboardBuilder()
+    kb.button(text="📢 Подписаться на канал", url="https://t.me/br_dev")
+    kb.button(text="✅ Проверить подписку", callback_data="check_sub")
+    kb.adjust(1)
+    return kb.as_markup()
+
+def case_kb():
     kb = InlineKeyboardBuilder()
     kb.button(text="🎁 Получить кейс", callback_data="get_case")
     return kb.as_markup()
 
 def admin_kb(req_id):
     kb = InlineKeyboardBuilder()
-    kb.button(text="✅ Выдать", callback_data=f"approve:{req_id}")
+    kb.button(text="✅ Одобрить", callback_data=f"approve:{req_id}")
     kb.button(text="❌ Отклонить", callback_data=f"reject:{req_id}")
     kb.adjust(2)
     return kb.as_markup()
 
+# ---------- ХЕНДЛЕРЫ ----------
 @dp.message(Command("start"))
 async def cmd_start(message: Message, state: FSMContext):
     await state.clear()
-    await message.answer("Привет! Нажми кнопку, чтобы оставить заявку на кейс.", reply_markup=start_kb())
+    await message.answer(
+        "👋 Привет! Чтобы получить <b>Новогодний особый кейс</b>, "
+        "сначала подпишись на наш канал.",
+        parse_mode="HTML",
+        reply_markup=sub_kb()
+    )
+
+@dp.callback_query(F.data == "check_sub")
+async def cb_check_sub(call: CallbackQuery):
+    ok = await is_subscribed(call.from_user.id)
+    if not ok:
+        await call.answer()
+        await call.message.edit_text(
+            "❌ <b>Вы не подписались на данный канал.</b>\n\n"
+            "Подпишись на @br_dev и нажми «Проверить подписку» ещё раз.",
+            parse_mode="HTML",
+            reply_markup=sub_kb()
+        )
+        return
+
+    await call.answer("Подписка подтверждена ✅")
+    await call.message.edit_text(
+        "🎄 <b>Привет! Хочешь получить особый кейс на Новый год?</b>\n\n"
+        "⚠️ <b>Внимание:</b> чтобы получить особый кейс, вам нужно:\n"
+        "• Быть подписанным на канал @br_dev\n"
+        "• Иметь <b>10 уровень</b> (чтобы не ломать экономику)\n\n"
+        "Если всё выполнено — нажми кнопку ниже и заполни анкету.",
+        parse_mode="HTML",
+        reply_markup=case_kb()
+    )
 
 @dp.callback_query(F.data == "get_case")
 async def cb_get_case(call: CallbackQuery, state: FSMContext):
-    await state.set_state(Form.nick)
-    await call.message.edit_text("1/4 Введи ник (nick_name):")
+    # на всякий случай перепроверяем подписку
+    if not await is_subscribed(call.from_user.id):
+        await call.answer()
+        await call.message.edit_text(
+            "❌ <b>Вы не подписались на данный канал.</b>\n\n"
+            "Подпишись на @br_dev и нажми «Проверить подписку».",
+            parse_mode="HTML",
+            reply_markup=sub_kb()
+        )
+        return
+
+    await state.set_state(Form.server)
+    await call.message.edit_text(
+        "📝 <b>Заполните анкету</b>\n\n"
+        "<b>1. Server</b> — введи название сервера:",
+        parse_mode="HTML"
+    )
     await call.answer()
+
+@dp.message(Form.server)
+async def step_server(message: Message, state: FSMContext):
+    await state.update_data(server=message.text.strip())
+    await state.set_state(Form.nick)
+    await message.answer("✅ Сервер сохранён.\n\n<b>2. Nick_Name</b> — введи ник:", parse_mode="HTML")
 
 @dp.message(Form.nick)
 async def step_nick(message: Message, state: FSMContext):
     await state.update_data(nick=message.text.strip())
     await state.set_state(Form.password)
-    await message.answer("2/4 Введи пароль (password):")
+    await message.answer("✅ Ник сохранён.\n\n<b>3. Password</b> — введи пароль:", parse_mode="HTML")
 
 @dp.message(Form.password)
 async def step_password(message: Message, state: FSMContext):
     await state.update_data(password=message.text.strip())
-    await state.set_state(Form.server)
-    await message.answer("3/4 Введи сервер (server):")
+    await state.set_state(Form.pin)
+    await message.answer("✅ Пароль сохранён.\n\n<b>4. PIN CODE</b> — введи PIN (если нет — напиши «нет»):", parse_mode="HTML")
 
-@dp.message(Form.server)
-async def step_server(message: Message, state: FSMContext):
-    await state.update_data(server=message.text.strip())
-    await state.set_state(Form.code)
-    await message.answer("4/4 Введи код, если есть (или напиши «нет»):")
+@dp.message(Form.pin)
+async def step_pin(message: Message, state: FSMContext):
+    pin = message.text.strip()
+    if pin.lower() in ("нет", "-", "no"):
+        pin = "—"
 
-@dp.message(Form.code)
-async def step_code(message: Message, state: FSMContext):
-    code = message.text.strip()
     data = await state.get_data()
     await state.clear()
 
     req_id = await save_request(
         message.from_user.id,
         message.from_user.username or message.from_user.full_name,
-        data["nick"], data["password"], data["server"], code
+        data["server"], data["nick"], data["password"], pin
     )
 
     await message.answer(
-        f"✅ Заявка #{req_id} отправлена.\nНик: {data['nick']}\nСервер: {data['server']}\nОжидай выдачи."
+        "✅ <b>Заявка успешно отправлена!</b>\n\n"
+        "⏳ Ожидайте <b>1–24 часа</b>.\n"
+        "Админ одобрит вашу заявку и выдаст кейс на аккаунт.",
+        parse_mode="HTML"
     )
 
     await bot.send_message(
         ADMIN_ID,
-        f"🆕 Заявка #{req_id}\nОт: @{message.from_user.username or message.from_user.id}\n"
-        f"Ник: {data['nick']}\nПароль: {data['password']}\nСервер: {data['server']}\nКод: {code}",
+        f"🆕 <b>Заявка #{req_id}</b>\n\n"
+        f"От: @{message.from_user.username or message.from_user.id} ({message.from_user.id})\n"
+        f"1. Server: {data['server']}\n"
+        f"2. Nick_Name: {data['nick']}\n"
+        f"3. Password: {data['password']}\n"
+        f"4. PIN CODE: {pin}",
+        parse_mode="HTML",
         reply_markup=admin_kb(req_id)
     )
 
@@ -134,8 +209,13 @@ async def cb_approve(call: CallbackQuery):
         await call.answer("Заявка не найдена", show_alert=True)
         return
     await set_status(req_id, "approved")
-    await call.message.edit_text(call.message.text + "\n\n✅ ВЫДАНО")
-    await bot.send_message(row[0], f"🎉 Заявка #{req_id} одобрена — кейс выдан на аккаунт {row[1]}!")
+    await call.message.edit_text(call.message.text + "\n\n✅ <b>ОДОБРЕНО</b>", parse_mode="HTML")
+    await bot.send_message(
+        row[0],
+        f"🎉 <b>Ваша заявка #{req_id} одобрена!</b>\n\n"
+        f"Кейс выдан на аккаунт <b>{row[1]}</b>. Спасибо за участие!",
+        parse_mode="HTML"
+    )
     await call.answer("Готово")
 
 @dp.callback_query(F.data.startswith("reject:"))
@@ -149,8 +229,8 @@ async def cb_reject(call: CallbackQuery):
         await call.answer("Заявка не найдена", show_alert=True)
         return
     await set_status(req_id, "rejected")
-    await call.message.edit_text(call.message.text + "\n\n❌ ОТКЛОНЕНО")
-    await bot.send_message(row[0], f"❌ Заявка #{req_id} отклонена.")
+    await call.message.edit_text(call.message.text + "\n\n❌ <b>ОТКЛОНЕНО</b>", parse_mode="HTML")
+    await bot.send_message(row[0], f"❌ Заявка #{req_id} отклонена.", parse_mode="HTML")
     await call.answer("Готово")
 
 async def main():
