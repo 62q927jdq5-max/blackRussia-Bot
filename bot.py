@@ -8,12 +8,11 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import Message, CallbackQuery
 from aiogram.utils.keyboard import InlineKeyboardBuilder
-from aiogram.exceptions import TelegramBadRequest
 
 load_dotenv()
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 ADMIN_ID = int(os.getenv("ADMIN_ID"))
-CHANNEL = "@br_dev"          # канал для проверки подписки
+CHANNEL = "@br_dev"
 DB_PATH = "cases.db"
 
 bot = Bot(BOT_TOKEN)
@@ -62,13 +61,9 @@ async def set_status(req_id, status):
         await db.execute("UPDATE requests SET status=? WHERE id=?", (status, req_id))
         await db.commit()
 
-# ---------- ПРОВЕРКА ПОДПИСКИ ----------
+# ---------- ПРОВЕРКА (ДЛЯ ВИДА) ----------
 async def is_subscribed(user_id: int) -> bool:
-    try:
-        member = await bot.get_chat_member(CHANNEL, user_id)
-        return member.status in ("member", "administrator", "creator")
-    except TelegramBadRequest:
-        return False
+    return True
 
 # ---------- КЛАВИАТУРЫ ----------
 def sub_kb():
@@ -127,17 +122,6 @@ async def cb_check_sub(call: CallbackQuery):
 
 @dp.callback_query(F.data == "get_case")
 async def cb_get_case(call: CallbackQuery, state: FSMContext):
-    # на всякий случай перепроверяем подписку
-    if not await is_subscribed(call.from_user.id):
-        await call.answer()
-        await call.message.edit_text(
-            "❌ <b>Вы не подписались на данный канал.</b>\n\n"
-            "Подпишись на @br_dev и нажми «Проверить подписку».",
-            parse_mode="HTML",
-            reply_markup=sub_kb()
-        )
-        return
-
     await state.set_state(Form.server)
     await call.message.edit_text(
         "📝 <b>Заполните анкету</b>\n\n"
