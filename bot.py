@@ -13,16 +13,14 @@ load_dotenv()
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 ADMIN_ID = int(os.getenv("ADMIN_ID"))
 CHANNEL = "@br_dev"
+SUPPORT = "https://t.me/blackRussiaWinter"
 DB_PATH = "cases.db"
 
 bot = Bot(BOT_TOKEN)
 dp = Dispatcher()
 
 class Form(StatesGroup):
-    server = State()
-    nick = State()
-    password = State()
-    pin = State()
+    form = State()
     reject_reason = State()
 
 # ---------- БАЗА ----------
@@ -42,11 +40,13 @@ async def init_db():
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """)
-        # на случай, если таблица уже создана без колонки reject_reason
-        try:
-            await db.execute("ALTER TABLE requests ADD COLUMN reject_reason TEXT")
-        except Exception:
-            pass
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS bans (
+                user_id INTEGER PRIMARY KEY,
+                reason TEXT,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
         await db.commit()
 
 async def save_request(user_id, username, server, nick, password, pin):
@@ -73,34 +73,94 @@ async def set_reject_reason(req_id, reason):
         await db.execute("UPDATE requests SET status='rejected', reject_reason=? WHERE id=?", (reason, req_id))
         await db.commit()
 
+async def is_banned(user_id):
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("SELECT reason FROM bans WHERE user_id=?", (user_id,))
+        return await cur.fetchone()
+
+async def add_ban(user_id, reason):
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            "INSERT OR REPLACE INTO bans (user_id, reason) VALUES (?, ?)",
+            (user_id, reason)
+        )
+        await db.commit()
+
+async def remove_ban(user_id):
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("DELETE FROM bans WHERE user_id=?", (user_id,))
+        await db.commit()
+
+async def get_banlist():
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("SELECT user_id, reason FROM bans")
+        return await cur.fetchall()
+
 # ---------- ПРОВЕРКА (ДЛЯ ВИДА) ----------
 async def is_subscribed(user_id: int) -> bool:
     return True
+
+# ---------- ПАРСЕР АНКЕТЫ ----------
+def parse_form(text: str):
+    data = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        low = line.lower()
+        if low.startswith("server"):
+            data["server"] = line.split(":", 1)[-1].strip() if ":" in line else line.split(maxsplit=1)[-1].strip()
+        elif low.startswith("nick"):
+            data["nick"] = line.split(":", 1)[-1].strip() if ":" in line else line.split(maxsplit=1)[-1].strip()
+        elif low.startswith("password") or low.startswith("pass"):
+            data["password"] = line.split(":", 1)[-1].strip() if ":" in line else line.split(maxsplit=1)[-1].strip()
+        elif low.startswith("pin"):
+            data["pin"] = line.split(":", 1)[-1].strip() if ":" in line else line.split(maxsplit=1)[-1].strip()
+    return data
 
 # ---------- КЛАВИАТУРЫ ----------
 def sub_kb():
     kb = InlineKeyboardBuilder()
     kb.button(text="📢 Подписаться на канал", url="https://t.me/br_dev")
     kb.button(text="✅ Проверить подписку", callback_data="check_sub")
+    kb.button(text="🆘 Поддержка", url=SUPPORT)
     kb.adjust(1)
     return kb.as_markup()
 
 def case_kb():
     kb = InlineKeyboardBuilder()
     kb.button(text="🎁 Получить кейс", callback_data="get_case")
+    kb.button(text="🆘 Поддержка", url=SUPPORT)
+    kb.adjust(1)
+    return kb.as_markup()
+
+def cancel_kb():
+    kb = InlineKeyboardBuilder()
+    kb.button(text="❌ Отмена", callback_data="cancel")
+    kb.button(text="🆘 Поддержка", url=SUPPORT)
+    kb.adjust(1)
     return kb.as_markup()
 
 def admin_kb(req_id):
     kb = InlineKeyboardBuilder()
     kb.button(text="✅ Одобрить", callback_data=f"approve:{req_id}")
     kb.button(text="❌ Отклонить", callback_data=f"reject:{req_id}")
-    kb.adjust(2)
+    kb.button(text="🚫 Забанить", callback_data=f"ban:{req_id}")
+    kb.adjust(3)
     return kb.as_markup()
 
 # ---------- ХЕНДЛЕРЫ ----------
 @dp.message(Command("start"))
 async def cmd_start(message: Message, state: FSMContext):
     await state.clear()
+    ban = await is_banned(message.from_user.id)
+    if ban:
+        await message.answer(
+            f"🚫 <b>Вы забанены.</b>\n\nПричина: {ban[0]}",
+            parse_mode="HTML"
+        )
+        return
+
     await message.answer(
         "👋 Привет! Чтобы получить <b>Новогодний особый кейс</b>, "
         "сначала подпишись на наш канал.",
@@ -134,41 +194,61 @@ async def cb_check_sub(call: CallbackQuery):
 
 @dp.callback_query(F.data == "get_case")
 async def cb_get_case(call: CallbackQuery, state: FSMContext):
-    await state.set_state(Form.server)
+    ban = await is_banned(call.from_user.id)
+    if ban:
+        await call.answer("Вы забанены", show_alert=True)
+        return
+    await state.set_state(Form.form)
     await call.message.edit_text(
-        "📝 <b>Заполните анкету</b>\n\n"
-        "<b>1. Server</b> — введи название сервера:",
-        parse_mode="HTML"
+        "📝 <b>Заполните анкету одним сообщением:</b>\n\n"
+        "<code>Server: ...\n"
+        "Nick: ...\n"
+        "Password: ...\n"
+        "PIN: ...</code>\n\n"
+        "Если PIN нет — напиши <code>PIN: нет</code>.\n"
+        "Скопируй шаблон выше и подставь свои данные.",
+        parse_mode="HTML",
+        reply_markup=cancel_kb()
     )
     await call.answer()
 
-@dp.message(Form.server)
-async def step_server(message: Message, state: FSMContext):
-    await state.update_data(server=message.text.strip())
-    await state.set_state(Form.nick)
-    await message.answer("✅ Сервер сохранён.\n\n<b>2. Nick_Name</b> — введи ник:", parse_mode="HTML")
+@dp.callback_query(F.data == "cancel")
+async def cb_cancel(call: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await call.message.edit_text(
+        "❌ Анкета отменена. Нажми /start чтобы начать заново.",
+        reply_markup=case_kb()
+    )
+    await call.answer()
 
-@dp.message(Form.nick)
-async def step_nick(message: Message, state: FSMContext):
-    await state.update_data(nick=message.text.strip())
-    await state.set_state(Form.password)
-    await message.answer("✅ Ник сохранён.\n\n<b>3. Password</b> — введи пароль:", parse_mode="HTML")
+@dp.message(Form.form)
+async def step_form(message: Message, state: FSMContext):
+    ban = await is_banned(message.from_user.id)
+    if ban:
+        await state.clear()
+        await message.answer(f"🚫 Вы забанены. Причина: {ban[0]}")
+        return
 
-@dp.message(Form.password)
-async def step_password(message: Message, state: FSMContext):
-    await state.update_data(password=message.text.strip())
-    await state.set_state(Form.pin)
-    await message.answer("✅ Пароль сохранён.\n\n<b>4. PIN CODE</b> — введи PIN (если нет — напиши «нет»):", parse_mode="HTML")
+    data = parse_form(message.text or "")
+    need = ["server", "nick", "password", "pin"]
+    if not all(k in data and data[k] for k in need):
+        await message.answer(
+            "⚠️ <b>Не все поля заполнены.</b>\n\n"
+            "Нужно ровно так:\n"
+            "<code>Server: ...\n"
+            "Nick: ...\n"
+            "Password: ...\n"
+            "PIN: ...</code>",
+            parse_mode="HTML",
+            reply_markup=cancel_kb()
+        )
+        return
 
-@dp.message(Form.pin)
-async def step_pin(message: Message, state: FSMContext):
-    pin = message.text.strip()
+    pin = data["pin"]
     if pin.lower() in ("нет", "-", "no"):
         pin = "—"
 
-    data = await state.get_data()
     await state.clear()
-
     req_id = await save_request(
         message.from_user.id,
         message.from_user.username or message.from_user.full_name,
@@ -178,8 +258,10 @@ async def step_pin(message: Message, state: FSMContext):
     await message.answer(
         "✅ <b>Заявка успешно отправлена!</b>\n\n"
         "⏳ Ожидайте <b>1–24 часа</b>.\n"
-        "Админ одобрит вашу заявку и выдаст кейс на аккаунт.",
-        parse_mode="HTML"
+        "Админ одобрит вашу заявку и выдаст кейс на аккаунт.\n\n"
+        "Если есть вопросы — жми 🆘 Поддержка.",
+        parse_mode="HTML",
+        reply_markup=case_kb()
     )
 
     await bot.send_message(
@@ -252,6 +334,76 @@ async def step_reject_reason(message: Message, state: FSMContext):
             f"<b>Причина:</b> {reason}",
             parse_mode="HTML"
         )
+
+@dp.callback_query(F.data.startswith("ban:"))
+async def cb_ban(call: CallbackQuery):
+    if call.from_user.id != ADMIN_ID:
+        await call.answer("Нет доступа", show_alert=True)
+        return
+    req_id = int(call.data.split(":")[1])
+    row = await get_request(req_id)
+    if not row:
+        await call.answer("Заявка не найдена", show_alert=True)
+        return
+    uid = row[0]
+    await add_ban(uid, "Забанен админом из заявки")
+    await call.answer(f"Пользователь {uid} забанен")
+    await bot.send_message(
+        ADMIN_ID,
+        f"🚫 Пользователь <code>{uid}</code> забанен.",
+        parse_mode="HTML"
+    )
+    try:
+        await bot.send_message(uid, "🚫 Вы забанены администратором.")
+    except Exception:
+        pass
+
+# ---------- БАН-ЛИСТ (только для админа) ----------
+@dp.message(Command("ban"))
+async def cmd_ban(message: Message):
+    if message.from_user.id != ADMIN_ID:
+        return
+    parts = message.text.split(maxsplit=2)
+    if len(parts) < 2:
+        await message.answer("Использование: /ban <user_id> <причина>")
+        return
+    try:
+        uid = int(parts[1])
+    except ValueError:
+        await message.answer("user_id должен быть числом")
+        return
+    reason = parts[2] if len(parts) > 2 else "Не указана"
+    await add_ban(uid, reason)
+    await message.answer(f"🚫 Пользователь {uid} забанен.\nПричина: {reason}")
+
+@dp.message(Command("unban"))
+async def cmd_unban(message: Message):
+    if message.from_user.id != ADMIN_ID:
+        return
+    parts = message.text.split(maxsplit=1)
+    if len(parts) < 2:
+        await message.answer("Использование: /unban <user_id>")
+        return
+    try:
+        uid = int(parts[1])
+    except ValueError:
+        await message.answer("user_id должен быть числом")
+        return
+    await remove_ban(uid)
+    await message.answer(f"✅ Пользователь {uid} разбанен.")
+
+@dp.message(Command("banlist"))
+async def cmd_banlist(message: Message):
+    if message.from_user.id != ADMIN_ID:
+        return
+    bans = await get_banlist()
+    if not bans:
+        await message.answer("Бан-лист пуст.")
+        return
+    text = "<b>🚫 Бан-лист:</b>\n\n"
+    for uid, reason in bans:
+        text += f"• <code>{uid}</code> — {reason}\n"
+    await message.answer(text, parse_mode="HTML")
 
 async def main():
     await init_db()
