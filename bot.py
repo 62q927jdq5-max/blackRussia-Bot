@@ -10,8 +10,8 @@ from aiogram.types import Message, CallbackQuery
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 load_dotenv()
-BOT_TOKEN = os.getenv("9169435964:AAE3cBX1zSGzRIdkcan_BWa1vQVRJJATlgw")
-ADMIN_ID = int(os.getenv("644171616"))
+BOT_TOKEN = os.getenv("BOT_TOKEN")
+ADMIN_ID = int(os.getenv("ADMIN_ID"))
 DB_PATH = "cases.db"
 
 bot = Bot(BOT_TOKEN)
